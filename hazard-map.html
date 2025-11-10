@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Leaflet Map Marker & Route App（スタート・ゴール表示改善版）</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css"/>
+<link rel="stylesheet" href="https://unpkg.com/leaflet-control-geocoder/dist/Control.Geocoder.css"/>
+<style>
+html, body { margin:0; padding:0; height:100vh; display:flex; flex-direction:column; font-family:sans-serif; }
+#buttonContainer { display:flex; justify-content:space-between; padding:8px; background:#f9f9f9; gap:8px; flex-wrap:wrap;}
+button { padding:6px 12px; cursor:pointer; border-radius:6px; border:1px solid #ccc; transition:0.2s;}
+button:disabled { opacity:0.5; cursor:default;}
+#map { flex:1; }
+#markerListContainer { max-height:150px; overflow-x:auto; overflow-y:hidden; padding:8px; border-top:1px solid #ccc; background:#f9f9f9; display:flex; gap:8px; white-space:nowrap;}
+.marker-item { display:flex; align-items:flex-start; gap:8px; border-right:1px solid #ddd; cursor:pointer; min-width:300px; padding:4px;}
+.marker-number { width:24px;height:24px;background:red;color:white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-weight:bold;}
+.marker-info { display:flex; flex-direction:column; gap:2px; font-size:14px; flex:1; }
+.marker-thumb { width:60px; height:60px; object-fit:contain; border-radius:6px; flex-shrink:0; }
+.start-marker b { background:#28a745;color:white;padding:2px 6px;border-radius:4px; }
+.goal-marker b { background:#dc3545;color:white;padding:2px 6px;border-radius:4px; }
+.popup-display button { margin:2px 0; }
+.rating-stars span { cursor:pointer; font-size:20px; }
+</style>
+</head>
+<body>
+<div id="buttonContainer">
+  <div>
+    <button id="addMarkerBtn">マーカーモード OFF</button>
+    <button id="addRouteBtn">ルートモード OFF</button>
+    <button id="undoBtn" disabled>戻る</button>
+    <button id="redoBtn" disabled>進む</button>
+  </div>
+  <button id="clearDataBtn" style="background:#dc3545;color:white;">保存データ削除</button>
+</div>
+<div id="map"></div>
+<div id="markerListContainer"></div>
+
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-control-geocoder/dist/Control.Geocoder.js"></script>
+<script>
+// --- 基本設定 ---
+const map=L.map('map').setView([35.690579,139.698186],16);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{ attribution:'© OpenStreetMap contributors' }).addTo(map);
+L.Control.geocoder({ defaultMarkGeocode:false }).on('markgeocode', e=>map.setView(e.geocode.center, 19)).addTo(map);
+
+const addMarkerBtn=document.getElementById('addMarkerBtn');
+const addRouteBtn=document.getElementById('addRouteBtn');
+const undoBtn=document.getElementById('undoBtn');
+const redoBtn=document.getElementById('redoBtn');
+const clearDataBtn=document.getElementById('clearDataBtn');
+const markerListContainer=document.getElementById('markerListContainer');
+
+let addMarkerMode=false, addRouteMode=false;
+let markers=[], routes=[], routePoints=[], routeLine=null;
+let undoStacks=[], redoStacks=[], currentRouteIndex=0;
+const routeColors=['blue','red','green','orange','purple','brown'];
+const categories=['転倒','転落','激突','交通事故','落下','狭路','雑踏','雨天'];
+
+// --- ボタン更新 ---
+function updateButtonStates(){
+  addMarkerBtn.style.background=addMarkerMode?"#28a745":"";
+  addMarkerBtn.style.color=addMarkerMode?"white":"";
+  addRouteBtn.style.background=addRouteMode?"#007bff":"";
+  addRouteBtn.style.color=addRouteMode?"white":"";
+  updateUndoRedoButtons();
+  map.getContainer().style.cursor=(addMarkerMode||addRouteMode)?'crosshair':'';
+}
+addMarkerBtn.addEventListener("click",()=>{
+  addMarkerMode=!addMarkerMode;
+  if(addMarkerMode){ if(addRouteMode) stopRouteMode(); addMarkerBtn.textContent='マーカーモード ON'; addRouteBtn.textContent='ルートモード OFF'; }
+  else addMarkerBtn.textContent='マーカーモード OFF';
+  updateButtonStates();
+});
+addRouteBtn.addEventListener("click", ()=>{
+  addRouteMode=!addRouteMode;
+  if(addRouteMode){ if(addMarkerMode) addMarkerMode=false; startRouteMode(); addRouteBtn.textContent='ルートモード ON'; addMarkerBtn.textContent='マーカーモード OFF'; }
+  else{ stopRouteMode(); addRouteBtn.textContent='ルートモード OFF'; }
+  updateButtonStates();
+});
+
+// --- 画像圧縮 ---
+function compressImage(file, maxWidth=300, callback){
+  const reader=new FileReader();
+  reader.onload=function(e){
+    const img=new Image();
+    img.onload=function(){
+      const canvas=document.createElement('canvas');
+      const scale=Math.min(1,maxWidth/img.width);
+      canvas.width=img.width*scale; canvas.height=img.height*scale;
+      const ctx=canvas.getContext('2d');
+      ctx.drawImage(img,0,0,canvas.width,canvas.height);
+      callback(canvas.toDataURL('image/jpeg',0.7));
+    };
+    img.src=e.target.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+// --- マーカー追加 ---
+map.on('click', e=>{
+  if(addMarkerMode) addMarker(e.latlng);
+  else if(addRouteMode) addRoutePoint(e.latlng);
+});
+function addMarker(latlng){
+  const number=markers.length+1;
+  const icon=L.divIcon({
+    html:`<div style="
+      width:24px;height:24px;background:red;color:white;
+      border-radius:50%;display:flex;align-items:center;
+      justify-content:center;font-size:14px;font-weight:bold;">
+      ${number}</div>`,
+    className:'',
+    iconSize:[24,24], iconAnchor:[12,24], popupAnchor:[0,-24]
+  });
+  const marker=L.marker(latlng,{icon,rating:0,category:null,imageDataUrl:null,description:''}).addTo(map);
+  markers.push(marker);
+  createMarkerPopup(marker);
+  marker.openPopup();
+  updateMarkerList();
+}
+
+// --- マーカーポップアップ ---
+function createMarkerPopup(marker){
+  if(marker.getPopup()) return;
+  const popup=document.createElement('div');
+  popup.className='popup-display';
+  popup.innerHTML=`
+    <div style="margin-bottom:6px;">
+      <label>画像:</label><br>
+      <input type="file" accept="image/*"><br>
+      ${marker.imageDataUrl?`<img src="${marker.imageDataUrl}" style="max-width:100%;margin-top:4px;">`:''}
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <div>
+        <label>種別:</label><br>
+        <select id="categorySelect">
+          <option value="" ${!marker.category?'selected':''}>未選択</option>
+          ${categories.map(c=>`<option value="${c}" ${c===marker.category?'selected':''}>${c}</option>`).join('')}
+        </select>
+      </div>
+      <div>
+        <label>危険度:</label><br>
+        <div id="ratingDiv" class="rating-stars"></div>
+      </div>
+    </div>
+    <div style="margin-top:6px;">
+      <label>説明:</label><br>
+      <textarea>${marker.description||''}</textarea>
+    </div>
+    <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+      <button class="save-btn">保存</button>
+      <button class="delete-btn">削除</button>
+    </div>
+  `;
+  const textarea=popup.querySelector('textarea');
+  const categorySelect=popup.querySelector('#categorySelect');
+  const saveBtn=popup.querySelector('.save-btn');
+  const deleteBtn=popup.querySelector('.delete-btn');
+  const ratingDiv=popup.querySelector('#ratingDiv');
+  const fileInput=popup.querySelector('input[type="file"]');
+
+  function renderStars(rating){
+    ratingDiv.innerHTML='';
+    for(let i=1;i<=5;i++){
+      const star=document.createElement('span');
+      star.textContent=i<=rating?'★':'☆';
+      star.style.color=i<=rating?'gold':'black';
+      star.style.fontSize='28px';
+      star.addEventListener('click', e=>{
+        e.stopPropagation();
+        marker.rating=i;
+        renderStars(i);
+        updateMarkerList();
+      });
+      ratingDiv.appendChild(star);
+    }
+  }
+  renderStars(marker.rating||0);
+
+  fileInput.addEventListener('change', ()=>{
+    const file=fileInput.files[0];
+    if(!file) return;
+    compressImage(file,300,url=>{
+      marker.imageDataUrl=url;
+      let existingImg=popup.querySelector('img');
+      if(existingImg) existingImg.src=url;
+      else {
+        const imgEl=document.createElement('img');
+        imgEl.src=url;
+        imgEl.style.maxWidth='100%';
+        imgEl.style.marginTop='4px';
+        popup.insertBefore(imgEl, popup.firstChild.nextSibling);
+      }
+      updateMarkerList();
+    });
+  });
+
+  saveBtn.addEventListener('click', ()=>{
+    marker.description=textarea.value;
+    marker.category=categorySelect.value||'';
+    marker.closePopup();
+    saveData(); updateMarkerList();
+  });
+  deleteBtn.addEventListener('click', ()=>{
+    marker.closePopup();
+    map.removeLayer(marker);
+    markers=markers.filter(m=>m!==marker);
+    reassignMarkerNumbers();
+    saveData();
+  });
+  marker.bindPopup(popup);
+}
+
+// --- マーカー番号再割当 ---
+function reassignMarkerNumbers(){
+  markers.forEach((m,i)=>{
+    const html=`<div style="
+      width:24px;height:24px;background:red;color:white;
+      border-radius:50%;display:flex;align-items:center;
+      justify-content:center;font-size:14px;font-weight:bold;">
+      ${i+1}</div>`;
+    const icon=L.divIcon({html,className:'',iconSize:[24,24],iconAnchor:[12,24],popupAnchor:[0,-24]});
+    m.setIcon(icon);
+  });
+  updateMarkerList();
+}
+
+// --- 一覧更新 ---
+function updateMarkerList(){
+  markerListContainer.innerHTML='';
+  markers.forEach((m,i)=>{
+    const div=document.createElement('div'); 
+    div.className='marker-item';
+    const stars=[...Array(5)].map((_,j)=>`<span style="color:${j<(m.rating||0)?'gold':'black'}">${j<(m.rating||0)?'★':'☆'}</span>`).join('');
+    let imgHtml='';
+    if(m.imageDataUrl) imgHtml=`<img class="marker-thumb" src="${m.imageDataUrl}">`;
+    const categoryText=m.category||'未選択';
+    div.innerHTML=`
+      <div class="marker-number">${i+1}</div>
+      ${imgHtml}
+      <div class="marker-info">
+        <div>${categoryText}</div>
+        <div class="rating-stars">${stars}</div>
+        <div>${m.description||''}</div>
+      </div>`;
+    div.addEventListener('click',()=>{ if(!m.getPopup()) createMarkerPopup(m); m.openPopup(); map.setView(m.getLatLng(), map.getZoom()); });
+    markerListContainer.appendChild(div);
+  });
+}
+
+// --- ルートモード ---
+function startRouteMode(){
+  addRouteMode=true;
+  routePoints=[];
+  const color=routeColors[currentRouteIndex%routeColors.length];
+  routeLine=L.polyline([], {color, weight:6}).addTo(map);
+  routes.push({line:routeLine, clickLine:null, start:null, goal:null, startVisible:true, goalVisible:true});
+  undoStacks[currentRouteIndex]=[];
+  redoStacks[currentRouteIndex]=[];
+}
+function addRoutePoint(latlng){ routePoints.push(latlng); routeLine.setLatLngs(routePoints); undoStacks[currentRouteIndex].push(latlng); redoStacks[currentRouteIndex]=[]; updateUndoRedoButtons(); saveData(); }
+function stopRouteMode(){
+  addRouteMode=false;
+  if(routeLine && routePoints.length>0){
+    const routeObj=routes[currentRouteIndex];
+    createRouteClickLine(routeObj);
+    updateStartGoalMarkers(routeObj);
+    routeObj.line.bringToFront();
+  }
+  routeLine=null;
+  currentRouteIndex++;
+  saveData();
+  updateButtonStates();
+}
+function updateUndoRedoButtons(){ const active=addRouteMode && routeLine; undoBtn.disabled=!active||undoStacks[currentRouteIndex]?.length===0; redoBtn.disabled=!active||redoStacks[currentRouteIndex]?.length===0; }
+undoBtn.addEventListener('click', ()=>{ if(!routeLine||undoStacks[currentRouteIndex].length===0)return; const rm=undoStacks[currentRouteIndex].pop(); redoStacks[currentRouteIndex].push(rm); routePoints.pop(); routeLine.setLatLngs(routePoints); updateUndoRedoButtons(); saveData(); });
+redoBtn.addEventListener('click', ()=>{ if(!routeLine||redoStacks[currentRouteIndex].length===0)return; const rs=redoStacks[currentRouteIndex].pop(); undoStacks[currentRouteIndex].push(rs); routePoints.push(rs); routeLine.setLatLngs(routePoints); updateUndoRedoButtons(); saveData(); });
+
+// --- スタート/ゴール ---
+function updateStartGoalMarkers(routeObj){
+  const latlngs=routeObj.line.getLatLngs();
+  if(latlngs.length===0) return;
+  if(routeObj.start) map.removeLayer(routeObj.start);
+  if(routeObj.goal) map.removeLayer(routeObj.goal);
+
+  routeObj.start=L.marker(latlngs[0],{icon:L.divIcon({html:'<b>スタート</b>', className:'start-marker', iconSize:[60,24], iconAnchor:[30,12]})});
+  routeObj.goal=L.marker(latlngs[latlngs.length-1],{icon:L.divIcon({html:'<b>ゴール</b>', className:'goal-marker', iconSize:[60,24], iconAnchor:[30,12]})});
+
+  if(routeObj.startVisible) routeObj.start.addTo(map);
+  if(routeObj.goalVisible) routeObj.goal.addTo(map);
+
+  routeObj.start.on('click', ()=>showRoutePopup(latlngs[0], routeObj));
+  routeObj.goal.on('click', ()=>showRoutePopup(latlngs[latlngs.length-1], routeObj));
+}
+
+// --- クリック用ライン ---
+function createRouteClickLine(routeObj){
+  if(routeObj.clickLine) map.removeLayer(routeObj.clickLine);
+  const latlngs=routeObj.line.getLatLngs();
+  routeObj.clickLine=L.polyline(latlngs,{color:'transparent', weight:20, interactive:true}).addTo(map);
+  routeObj.clickLine.on('click', e=>showRoutePopup(e.latlng, routeObj));
+}
+
+// --- ルートポップアップ ---
+function showRoutePopup(latlng, routeObj){
+  const popupContent=document.createElement('div');
+  const toggleStartBtn=document.createElement('button');
+  toggleStartBtn.textContent=routeObj.startVisible?'スタート非表示':'スタート表示';
+  toggleStartBtn.addEventListener('click', ()=>{
+    if(routeObj.start._map){ map.removeLayer(routeObj.start); routeObj.startVisible=false; } 
+    else { routeObj.start.addTo(map); routeObj.startVisible=true; }
+    map.closePopup();
+  });
+
+  const toggleGoalBtn=document.createElement('button');
+  toggleGoalBtn.textContent=routeObj.goalVisible?'ゴール非表示':'ゴール表示';
+  toggleGoalBtn.addEventListener('click', ()=>{
+    if(routeObj.goal._map){ map.removeLayer(routeObj.goal); routeObj.goalVisible=false; } 
+    else { routeObj.goal.addTo(map); routeObj.goalVisible=true; }
+    map.closePopup();
+  });
+
+  const deleteBtn=document.createElement('button');
+  deleteBtn.textContent='ルート削除';
+  deleteBtn.style.background='#dc3545';
+  deleteBtn.style.color='white';
+  deleteBtn.addEventListener('click', ()=>{
+    map.removeLayer(routeObj.line);
+    map.removeLayer(routeObj.clickLine);
+    if(routeObj.start) map.removeLayer(routeObj.start);
+    if(routeObj.goal) map.removeLayer(routeObj.goal);
+    routes=routes.filter(r=>r!==routeObj);
+    saveData();
+    map.closePopup();
+  });
+
+  popupContent.appendChild(toggleStartBtn);
+  popupContent.appendChild(document.createElement('br'));
+  popupContent.appendChild(toggleGoalBtn);
+  popupContent.appendChild(document.createElement('br'));
+  popupContent.appendChild(deleteBtn);
+  L.popup().setLatLng(latlng).setContent(popupContent).openOn(map);
+}
+
+// --- 保存/ロード ---
+function saveData(){
+  const data={
+    markers:markers.map(m=>({lat:m.getLatLng().lat,lng:m.getLatLng().lng,category:m.category||'',rating:m.rating||0,description:m.description||'',imageDataUrl:m.imageDataUrl||null})),
+    routes:routes.map(r=>({
+      color:r.line.options.color,
+      latlngs:r.line.getLatLngs().map(ll=>({lat:ll.lat,lng:ll.lng})),
+      startVisible:r.startVisible,
+      goalVisible:r.goalVisible
+    }))
+  };
+  localStorage.setItem('mapAppData',JSON.stringify(data));
+}
+function loadData(){
+  const raw=localStorage.getItem('mapAppData'); if(!raw) return;
+  const data=JSON.parse(raw);
+  if(Array.isArray(data.markers)) data.markers.forEach(m=>{
+    const icon=L.divIcon({html:`<div style="
+      width:24px;height:24px;background:red;color:white;
+      border-radius:50%;display:flex;align-items:center;
+      justify-content:center;font-size:14px;font-weight:bold;">
+      ${markers.length+1}</div>`,iconSize:[24,24],iconAnchor:[12,24],popupAnchor:[0,-24]});
+    const marker=L.marker([m.lat,m.lng],{icon,rating:m.rating,category:m.category,imageDataUrl:m.imageDataUrl,description:m.description}).addTo(map);
+    markers.push(marker);
+    createMarkerPopup(marker);
+  });
+  if(Array.isArray(data.routes)) data.routes.forEach(r=>{
+    const line=L.polyline(r.latlngs.map(p=>L.latLng(p.lat,p.lng)),{color:r.color,weight:6}).addTo(map);
+    const routeObj={line,clickLine:null,start:null,goal:null,startVisible:r.startVisible!==false,goalVisible:r.goalVisible!==false};
+    createRouteClickLine(routeObj);
+    updateStartGoalMarkers(routeObj);
+    routes.push(routeObj);
+  });
+  updateMarkerList();
+}
+loadData(); updateButtonStates();
+
+// --- データ削除 ---
+clearDataBtn.addEventListener('click', ()=>{
+  if(confirm('保存データを削除しますか？')){
+    markers.forEach(m=>map.removeLayer(m));
+    routes.forEach(r=>{
+      map.removeLayer(r.line);
+      if(r.clickLine) map.removeLayer(r.clickLine);
+      if(r.start) map.removeLayer(r.start);
+      if(r.goal) map.removeLayer(r.goal);
+    });
+    markers=[]; routes=[];
+    localStorage.removeItem('mapAppData'); location.reload();
+  }
+});
+</script>
+</body>
+</html>
